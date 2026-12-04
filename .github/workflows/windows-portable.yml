@@ -1,0 +1,222 @@
+name: Windows portable sync and release
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+concurrency:
+  group: windows-portable-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      candidate: ${{ steps.sync.outputs.candidate }}
+      sha: ${{ steps.sync.outputs.sha }}
+      old: ${{ steps.sync.outputs.old }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Reapply the tested changes to upstream master
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=https://github.com/ScanTailor-Advanced/scantailor-advanced.git
+          old=$(git rev-parse HEAD)
+          git fetch --no-tags "$upstream" master
+          base=$(git rev-parse FETCH_HEAD)
+          git fetch --no-tags origin master
+          candidate="rcd-sync-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --detach "$base"
+          git push origin "$base:refs/heads/$candidate"
+          trap 'git push origin --delete "$candidate" || true' EXIT
+
+          apply_patch() {
+            local commit="$1" path="$2" message="$3"
+            if ! git cherry-pick --no-commit "$commit"; then
+              gh issue create --repo "$GITHUB_REPOSITORY" \
+                --title "Windows portable sync: patch conflict" \
+                --body "The patch for $path no longer applies to upstream master ($base). Main and existing releases are unchanged. Review the conflict in https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID before releasing."
+              exit 1
+            fi
+            if git diff --cached --quiet; then
+              return
+            fi
+            test "$(git diff --cached --name-only)" = "$path"
+            local head sha
+            head=$(git rev-parse HEAD)
+            base64 -w0 "$path" > "$RUNNER_TEMP/file.b64"
+            jq -n --arg repo "$GITHUB_REPOSITORY" --arg branch "$candidate" \
+              --arg head "$head" --arg msg "$message" --arg path "$path" \
+              --rawfile contents "$RUNNER_TEMP/file.b64" \
+              '{query:"mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }", variables:{input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$head,message:{headline:$msg},fileChanges:{additions:[{path:$path,contents:$contents}]}}}}' \
+              | gh api graphql --input - > "$RUNNER_TEMP/commit-result.json"
+            sha=$(jq -er '.data.createCommitOnBranch.commit.oid' "$RUNNER_TEMP/commit-result.json")
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.verification.verified)" = true
+            git fetch --no-tags origin "$candidate"
+            test "$(git rev-parse FETCH_HEAD)" = "$sha"
+            test "$(git write-tree)" = "$(git rev-parse "$sha^{tree}")"
+            git reset --hard "$sha"
+          }
+
+          if [[ $(gh api repos/ScanTailor-Advanced/scantailor-advanced/pulls/197 --jq .merged) != true ]]; then
+            git fetch --no-tags "$upstream" 32554c14628d98b78683c7661a60291c2af93d01
+            apply_patch 32554c14628d98b78683c7661a60291c2af93d01 \
+              src/core/filters/output/OutputGenerator.cpp \
+              'fix(output): round content polygon before clipping (upstream PR #197)'
+          fi
+          apply_patch 3864250290e6436c61a59dddde99ce455f8d102e \
+            cmake/CopyToBuildDir.cmake \
+            'fix(cmake): copy runtime files next to the scantailor-advanced target'
+
+          sha=$(git rev-parse HEAD)
+          if git merge-base --is-ancestor "$base" "$old" && [[ $(git rev-parse "$old^{tree}") == $(git rev-parse "$sha^{tree}") ]]; then
+            git push origin --delete "$candidate"
+            candidate=main
+            sha=$old
+          fi
+          trap - EXIT
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    runs-on: windows-2022
+    env:
+      QT_VERSION: '6.8.3'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          modules: qtimageformats qtshadertools
+          cache: true
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-cache
+          key: vcpkg-${{ runner.os }}-x64-windows-static-md-v2
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\vcpkg-cache" | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = "$env:GITHUB_WORKSPACE\vcpkg-cache"
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install `
+            boost-test boost-foreach boost-lambda boost-multi-index boost-function boost-bind boost-smart-ptr boost-intrusive boost-iterator boost-type-traits boost-mpl boost-array libjpeg-turbo libpng tiff zlib `
+            --triplet x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Configure and compile
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja -DBUILD_TESTS=OFF -DPORTABLE_VERSION=ON -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
+            -DQT6_INSTALL_PREFIX="$env:QT_ROOT_DIR" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package portable Windows x64 ZIP (no executable launch)
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content version.h.in -Raw), '#define VERSION "([^"]+)"').Groups[1].Value
+          if (!$version) { throw 'Version missing' }
+          $package = "dist\ScanTailor-Advanced-$version [x64]"
+          New-Item -ItemType Directory -Path $package -Force | Out-Null
+          Copy-Item build\scantailor-advanced.exe -Destination "$package\scantailor.exe"
+          windeployqt --release --no-compiler-runtime "$package\scantailor.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" -Destination $package
+          New-Item -ItemType Directory -Path "$package\config\scantailor-advanced", "$package\translations" -Force | Out-Null
+          Set-Content -LiteralPath "$package\config\scantailor-advanced\scantailor-advanced.ini" -Value '[General]'
+          Get-ChildItem build -Filter 'scantailor-advanced_*.qm' | ForEach-Object {
+            Copy-Item $_.FullName -Destination "$package\translations\$($_.Name.Replace('scantailor-advanced_', 'scantailor_'))"
+          }
+          Copy-Item LICENSE -Destination "$package\LICENSE.txt"
+          foreach ($file in @('scantailor.exe','Qt6Core.dll','Qt6Gui.dll','Qt6Widgets.dll','Qt6Xml.dll','platforms\qwindows.dll','imageformats\qjpeg.dll','imageformats\qtiff.dll','translations\scantailor_de.qm','config\scantailor-advanced\scantailor-advanced.ini')) {
+            if (!(Test-Path -LiteralPath "$package\$file")) { throw "Missing $file" }
+          }
+          $headers = dumpbin /headers "$package\scantailor.exe"
+          if ($LASTEXITCODE -ne 0 -or !($headers -match '8664 machine \(x64\)')) { throw 'Executable is not x64' }
+          $files = Get-ChildItem -LiteralPath $package -Recurse -File
+          $names = @($files.Name)
+          foreach ($binary in $files | Where-Object { $_.Extension -in '.dll','.exe' }) {
+            $dependencies = dumpbin /dependents $binary.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Cannot read dependencies for $($binary.Name)" }
+            foreach ($line in $dependencies) {
+              if ($line -match '^\s+([^\s]+\.dll)\s*$') {
+                $dll = $Matches[1]
+                if ($dll -notin $names -and $dll -notmatch '^(api-ms-win-|ext-ms-win-)' -and !(Test-Path "$env:windir\System32\$dll")) {
+                  throw "Missing dependency $dll for $($binary.Name)"
+                }
+              }
+            }
+          }
+          Compress-Archive -LiteralPath $package -DestinationPath 'dist\ScanTailor-Advanced-Windows-x64.zip'
+          python -m zipfile -t 'dist\ScanTailor-Advanced-Windows-x64.zip'
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-portable-x64
+          path: dist/ScanTailor-Advanced-Windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [sync, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-portable-x64
+      - name: Promote tested source and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD: ${{ needs.sync.outputs.old }}
+          SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git push --force-with-lease="refs/heads/main:$OLD" origin "$SHA:refs/heads/main"
+          version=$(sed -n 's/^#define VERSION "\([^"]*\)"$/\1/p' version.h.in)
+          tag="windows-portable-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" ScanTailor-Advanced-Windows-x64.zip \
+            --target "$SHA" --title "ScanTailor Advanced $version — Windows x64 portable" \
+            --notes "Portable Windows x64 build of upstream master with the dewarping boundary fix from https://github.com/ScanTailor-Advanced/scantailor-advanced/pull/197 until merged. Extract the ZIP to a new folder; copy config/scantailor-advanced/scantailor-advanced.ini from the previous installation. Project format may differ from older releases; keep backups. Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --latest
+
+  cleanup:
+    needs: [sync, build, release]
+    if: always() && needs.sync.outputs.candidate != '' && needs.sync.outputs.candidate != 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Remove temporary sync branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.sync.outputs.candidate }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$CANDIDATE"
